@@ -1832,6 +1832,43 @@ def migrate_dedup_tracking_params(db):
         pass   # the cache loads lazily anyway; a failed eager reload is not fatal
 
 
+def normalize_existing_skills(db):
+    """Normalize existing skills data in resumes and persona records.
+    
+    Converts legacy skills formats to the canonical dict format:
+    {"Category": ["skill1", "skill2"]}
+    """
+    from backend.api.routes_resumes import normalize_skills
+    from backend.models.db import Resume, Persona
+    from sqlalchemy.orm.attributes import flag_modified
+    
+    # Normalize skills in Resume records
+    updated_resumes = 0
+    for resume in db.query(Resume).yield_per(100):
+        skills = resume.json_data.get("skills") if resume.json_data else None
+        if skills is not None:
+            normalized = normalize_skills(skills)
+            if skills != normalized:
+                resume.json_data["skills"] = normalized
+                flag_modified(resume, "json_data")
+                updated_resumes += 1
+    
+    # Normalize skills in Persona records
+    updated_personas = 0
+    for persona in db.query(Persona).yield_per(100):
+        skills = persona.resume_content.get("skills") if persona.resume_content else None
+        if skills is not None:
+            normalized = normalize_skills(skills)
+            if skills != normalized:
+                persona.resume_content["skills"] = normalized
+                flag_modified(persona, "resume_content")
+                updated_personas += 1
+    
+    if updated_resumes or updated_personas:
+        db.commit()
+        logging.info(f"Normalized skills for {updated_resumes} resumes and {updated_personas} personas")
+
+
 def run_seeds():
     # System code: migrations and seeds see every account (MT-2); new rows go to the owner.
     from backend.accounts.context import unscoped
@@ -1842,6 +1879,7 @@ def run_seeds():
             seed_settings(db)
             migrate_dedup_tracking_params(db)
             migrate_autofill_dicts(db)
+            normalize_existing_skills(db)
             seed_companies(db)
             seed_h1b_slugs(db)
             seed_searches(db)

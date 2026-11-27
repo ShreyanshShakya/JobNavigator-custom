@@ -11,6 +11,7 @@ from sqlalchemy.orm.attributes import flag_modified
 from backend.accounts.owned import get_owned_or_404, get_persona as _account_persona
 from backend.models.db import get_db, Persona, Resume, utcnow
 from backend.api._input import str_field
+from backend.api.routes_resumes import normalize_skills
 
 logger = logging.getLogger("jobnavigator.persona")
 
@@ -248,6 +249,38 @@ async def import_persona(request: Request, file: Optional[UploadFile] = File(Non
 
     contact = _contact_from_header(json_data.get("header") or {})
     content = _resume_content_from(json_data)
+    
+    # Normalize skills and projects in the imported content
+    if "skills" in content:
+        content["skills"] = normalize_skills(content.get("skills"))
+    if "projects" in content:
+        projects = content.get("projects", [])
+        if isinstance(projects, list):
+            normalized_projects = []
+            for p in projects:
+                if isinstance(p, dict):
+                    normalized_projects.append({
+                        "name": p.get("name", ""),
+                        "description": p.get("description", ""),
+                        "url": p.get("url", ""),
+                        "technologies": p.get("technologies", []) if isinstance(p.get("technologies"), list) else [],
+                        "bullets": p.get("bullets", []) if isinstance(p.get("bullets"), list) else [],
+                        "start_date": p.get("start_date"),
+                        "end_date": p.get("end_date"),
+                    })
+                else:
+                    # Handle string project entries
+                    normalized_projects.append({
+                        "name": str(p),
+                        "description": "",
+                        "url": "",
+                        "technologies": [],
+                        "bullets": [],
+                        "start_date": None,
+                        "end_date": None,
+                    })
+            content["projects"] = normalized_projects
+    
     employer = _current_company_from(content)
     if employer:
         contact["current_company"] = employer
