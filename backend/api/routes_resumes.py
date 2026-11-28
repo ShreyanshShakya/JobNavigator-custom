@@ -25,21 +25,178 @@ from backend.job_monitor import launch_background, JobAlreadyRunningError
 from backend.scraper._shared.link_kinds import job_link
 
 
-# ── Persona experience merge helpers ─────────────────────────────────────────
-# Used by _tailor_impl to merge Persona's experience into a base résumé: match entries
-# by normalized company + title-root, then dedupe bullets by Jaccard (≥0.40 with a shared numeric anchor, ≥0.50 without) — thresholds tuned against real corpus data.
+# ── Skills normalization ──────────────────────────────────────────────────────
+# Canonical skills format: {"Category": ["skill1", "skill2", ...]}
+# Handles legacy formats: list of strings, dict with string values, stringified lists/dicts.
 
-_COMPANY_SUFFIX_RE = re.compile(r'\b(inc|corp|corporation|ltd|llc|gmbh|ag|sa|plc|co)\.?$', re.IGNORECASE)
-_NUMERIC_RE = re.compile(r'\$?\d+(?:[.,]\d+)?[KMB%+]*')
-_WORD_RE = re.compile(r'[a-zA-Z]+')
+def normalize_skills(skills) -> dict:
+    """
+    Normalize skills to canonical format: {"Category": ["skill1", "skill2", ...]}
+    
+    Handles:
+    - List of strings -> {"Category": ["skill1", "skill2"]} (with heuristic categorization)
+    - Dict with string values -> {"Category": ["skill1"]}
+    - Dict with list values -> {"Category": ["skill1", "skill2"]}
+    - Stringified list: "['Python', 'SQL']" -> {"General": ["Python", "SQL"]}
+    - Stringified dict: "{'Programming': ['Python']}" -> {"Programming": ["Python"]}
+    - Null/empty -> {}
+    - Deduplicates skills within and across categories (case-insensitive)
+    """
+    if skills is None:
+        return {}
+    
+    # Skill category keywords for heuristic categorization
+    SKILL_CATEGORIES = {
+        "Programming": {
+            "python", "sql", "java", "javascript", "typescript", "c++", "c#", "go", "rust", 
+            "ruby", "php", "swift", "kotlin", "scala", "r", "matlab", "perl", "bash", 
+            "powershell", "html", "css", "scss", "less"
+        },
+        "Machine Learning": {
+            "pytorch", "tensorflow", "keras", "scikit-learn", "sklearn", "xgboost", 
+            "lightgbm", "catboost", "huggingface", "transformers", "bert", "gpt", "llm", 
+            "nlp", "computer vision", "cnn", "rnn", "lstm", "gan", "reinforcement learning",
+            "deep learning", "machine learning", "ml", "ai", "artificial intelligence",
+            "pandas", "numpy", "scipy", "matplotlib", "seaborn", "plotly"
+        },
+        "Data Engineering": {
+            "pandas", "numpy", "spark", "hadoop", "kafka", "airflow", "dbt", "snowflake", 
+            "redshift", "bigquery", "etl", "elt", "data warehouse", "data lake", "databricks",
+            "pyspark", "kafka streams", "flink", "beam", "mapreduce"
+        },
+        "DevOps": {
+            "docker", "kubernetes", "k8s", "aws", "gcp", "azure", "terraform", "ansible", 
+            "jenkins", "gitlab ci", "github actions", "ci/cd", "prometheus", "grafana",
+            "helm", "argo", "istio", "vault", "consul", "nomad"
+        },
+        "Databases": {
+            "postgresql", "postgres", "mysql", "mongodb", "redis", "elasticsearch", 
+            "cassandra", "dynamodb", "sqlite", "oracle", "sql server", "mariadb",
+            "neo4j", "influxdb", "timescaledb"
+        },
+        "Tools": {
+            "git", "jira", "confluence", "figma", "vscode", "pycharm", "intellij", 
+            "vim", "emacs", "linux", "bash", "powershell", "nginx", "apache", "tomcat"
+        },
+        "Frameworks": {
+            "django", "flask", "fastapi", "spring", "spring boot", "express", "node.js",
+            "react", "vue", "angular", "next.js", "nuxt", "svelte", "rails", "laravel",
+            "dotnet", ".net", "asp.net", "gin", "echo", "fiber"
+        },
+    }
+    
+    def _categorize_skill(skill: str) -> str:
+        """Heuristically categorize a skill based on keywords."""
+        skill_lower = skill.lower().strip()
+        for category, keywords in SKILL_CATEGORIES.items():
+            if skill_lower in keywords:
+                return category
+            # Check partial matches for compound skills
+            for keyword in keywords:
+                if keyword in skill_lower or skill_lower in keyword:
+                    return category
+        return "General"
+    
+    # Handle stringified structures (legacy data)
+    if isinstance(skills, str):
+        skills = skills.strip()
+        if not skills:
+            return {}
+        # Try to parse as JSON first
+        try:
+            import ast
+            parsed = ast.literal_eval(skills)
+            skills = parsed
+        except (ValueError, SyntaxError):
+            # Not a valid Python literal, treat as comma-separated skills
+            skills = [s.strip() for s in skills.split(',') if s.strip()]
+    
+    if not skills:
+        return {}
+    
+    # Handle list of strings -> categorize heuristically
+    if isinstance(skills, list):
+        categorized = {}
+        seen_global = set()
+        for skill in skills:
+            if isinstance(skill, str):
+                skill_clean = skill.strip()
+                if skill_clean and skill_clean.lower() not in seen_global:
+                    seen_global.add(skill_clean.lower())
+                    category = _categorize_skill(skill_clean)
+                    if category not in categorized:
+                        categorized[category] = []
+                    categorized[category].append(skill_clean)
+        return categorized
+    
+    # Handle dict: {"Category": ["skill1", "skill2"]} or {"Category": "skill"}
+    if isinstance(skills, dict):
+        result = {}
+        seen_global = set()
+        for category, skills_list in skills.items():
+            if not isinstance(category, str):
+                continue
+            cat_clean = category.strip()
+            if not cat_clean:
+                continue
+            
+            # Normalize skills list for this category
+            if isinstance(skills_list, str):
+                # Single skill as string
+                skills_items = [s.strip() for s in skills_list.split(',') if s.strip()]
+            elif isinstance(skills_list, list):
+                skills_items = [str(s).strip() for s in skills_list if str(s).strip()]
+            else:
+                skills_items = [str(skills_list).strip()] if skills_list else []
+            
+            # Deduplicate within category and globally
+            cat_seen = set()
+            normalized_items = []
+            for skill in skills_items:
+                skill_lower = skill.lower()
+                if skill_lower and skill_lower not in seen_global and skill_lower not in cat_seen:
+                    seen_global.add(skill_lower)
+                    cat_seen.add(skill_lower)
+                    normalized_items.append(skill)
+            
+            if normalized_items:
+                result[cat_clean] = normalized_items
+        
+        return result
+    
+    # Unknown type - try to convert to string and parse
+    try:
+        return normalize_skills(str(skills))
+    except Exception:
+        return {}
 
-_BULLET_STOPWORDS = {
-    "a", "an", "the", "and", "or", "of", "to", "in", "on", "at",
-    "by", "for", "with", "from", "as", "is", "was", "were", "be",
-    "been", "being", "have", "has", "had", "do", "does", "did",
-    "this", "that", "these", "those", "it", "its", "i", "we", "our",
-    "you", "your", "into", "via", "across", "per",
-}
+
+def deduplicate_skills(skills: dict) -> dict:
+    """Remove duplicate skills across categories (case-insensitive)."""
+    if not isinstance(skills, dict):
+        return {}
+    
+    seen = set()
+    result = {}
+    for category, skills_list in skills.items():
+        if not isinstance(skills_list, list):
+            continue
+        cat_seen = set()
+        normalized = []
+        for skill in skills_list:
+            if not isinstance(skill, str):
+                continue
+            skill_clean = skill.strip()
+            if not skill_clean:
+                continue
+            skill_lower = skill_clean.lower()
+            if skill_lower not in seen:
+                seen.add(skill_lower)
+                cat_seen.add(skill_lower)
+                normalized.append(skill_clean)
+        if normalized:
+            result[category] = normalized
+    return result
 
 _TITLE_ROOTS = (
     "manager", "engineer", "analyst", "developer", "designer",
@@ -1770,9 +1927,9 @@ async def parse_resume_pdf(pdf_bytes: bytes, db: Session) -> dict:
     if len(extracted_text.strip()) < 50:
         raise HTTPException(status_code=422, detail="Could not extract enough text from PDF. It may be image-based.")
 
-    schema_example = '{"header":{"name":"","contact_items":[{"text":"location"},{"text":"email","url":"mailto:email"},{"text":"LinkedIn","url":"linkedin.com/in/..."},{"text":"phone"}]},"summary":"","experience":[{"company":"","title":"","location":"","date":"","description":"","bullets":[]}],"skills":{},"education":[{"school":"","location":"","degree":""}],"projects":[],"publications":[]}'
+    schema_example = '{"header":{"name":"","contact_items":[{"text":"location"},{"text":"email","url":"mailto:email"},{"text":"LinkedIn","url":"linkedin.com/in/..."},{"text":"phone"}]},"summary":"","experience":[{"company":"","title":"","location":"","date":"","description":"","bullets":[]}],"skills":{"Programming":["Python","SQL"],"Machine Learning":["PyTorch","TensorFlow"]},"education":[{"school":"","location":"","degree":""}],"projects":[{"name":"","description":"","url":"","technologies":[],"bullets":[],"start_date":null,"end_date":null}],"publications":[{"title":"","venue":"","date":"","url":"","authors":[]}]}'
 
-    system_prompt = "You are a resume parser. Extract structured data from resume text. Return ONLY valid JSON, no markdown fences."
+    system_prompt = "You are a resume parser. Extract structured data from resume text. Return ONLY valid JSON, no markdown fences. Skills MUST be an object mapping category names to arrays of skill strings. Projects MUST be an array of objects with name, description, url, technologies (array), bullets (array), start_date, end_date. Publications MUST be an array of objects with title, venue, date, url, authors (array)."
     user_prompt = (
         f"Parse this resume text into the following JSON structure. "
         f"Fill in all fields you can find. Use empty strings for missing fields, empty arrays for missing lists.\n\n"
@@ -1795,7 +1952,63 @@ async def parse_resume_pdf(pdf_bytes: bytes, db: Session) -> dict:
             raw_response = _resp["text"]
 
         try:
-            return _parse_model_json(raw_response)
+            parsed = _parse_model_json(raw_response)
+            # Normalize skills, projects, and publications
+            if "skills" in parsed:
+                parsed["skills"] = normalize_skills(parsed["skills"])
+            if "projects" in parsed:
+                # Ensure projects is a list of dicts with expected fields
+                projects = parsed.get("projects", [])
+                if isinstance(projects, list):
+                    normalized_projects = []
+                    for p in projects:
+                        if isinstance(p, dict):
+                            normalized_projects.append({
+                                "name": p.get("name", ""),
+                                "description": p.get("description", ""),
+                                "url": p.get("url", ""),
+                                "technologies": p.get("technologies", []) if isinstance(p.get("technologies"), list) else [],
+                                "bullets": p.get("bullets", []) if isinstance(p.get("bullets"), list) else [],
+                                "start_date": p.get("start_date"),
+                                "end_date": p.get("end_date"),
+                            })
+                        else:
+                            # Handle string project entries
+                            normalized_projects.append({
+                                "name": str(p),
+                                "description": "",
+                                "url": "",
+                                "technologies": [],
+                                "bullets": [],
+                                "start_date": None,
+                                "end_date": None,
+                            })
+                    parsed["projects"] = normalized_projects
+            if "publications" in parsed:
+                # Ensure publications is a list of dicts with expected fields
+                publications = parsed.get("publications", [])
+                if isinstance(publications, list):
+                    normalized_publications = []
+                    for pub in publications:
+                        if isinstance(pub, dict):
+                            normalized_publications.append({
+                                "title": pub.get("title", ""),
+                                "venue": pub.get("venue", ""),
+                                "date": pub.get("date", ""),
+                                "url": pub.get("url", ""),
+                                "authors": pub.get("authors", []) if isinstance(pub.get("authors"), list) else [],
+                            })
+                        else:
+                            # Handle string publication entries
+                            normalized_publications.append({
+                                "title": str(pub),
+                                "venue": "",
+                                "date": "",
+                                "url": "",
+                                "authors": [],
+                            })
+                    parsed["publications"] = normalized_publications
+            return parsed
         except json.JSONDecodeError as e:
             logger.error(f"LLM returned invalid JSON for PDF import: {e}\nRaw: {raw_response[:500]}")
             raise HTTPException(status_code=422, detail="LLM returned invalid JSON. Try again or enter data manually.")
